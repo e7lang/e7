@@ -272,7 +272,10 @@ class Gen:
         if k == 22:
             n = self.var(NNUM, narrowed_ok=True)
             if n:
-                return self.pick([f"({n} ?? {self.num(d - 1)})", f"({n} !== null ? {n} * 2 : -1)"])
+                coalesced = f"{n} ?? {self.num(d - 1)}"
+                # In an unreachable branch tsc can type the coalescing expression as `never`.
+                value = f"Number({coalesced})" if n in self.blocked else f"({coalesced})"
+                return self.pick([value, f"({n} !== null ? {n} * 2 : -1)"])
         if k == 23:
             dt = self.var(DATE)
             if dt:
@@ -447,7 +450,8 @@ class Gen:
                 return self.pick([f"({u} ?? \"none\")", f"({u}?.toUpperCase() ?? \"-\")", f"String({u}?.length)"])
             u = self.var(USTR, narrowed_ok=True)
             if u:
-                return f"({u} ?? \"none\")"
+                # Keep a string receiver for chained methods even in an unreachable branch.
+                return f"String({u} ?? \"none\")"
             n = self.var(NNUM)
             if n:
                 return f"({n}?.toFixed(2) ?? \"null\")"
