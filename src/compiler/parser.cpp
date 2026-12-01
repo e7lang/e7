@@ -26,10 +26,13 @@ struct Tok {
   Loc loc;
 };
 
-struct ParseError {
+struct ParseFailure {
   Loc loc;
   std::string msg;
 };
+
+// Only syntax errors are recoverable during speculative parsing.
+struct ParseError : ParseFailure {};
 
 // ------------------------------------------------------------------ lexer
 class Lexer {
@@ -92,7 +95,7 @@ class Lexer {
   uint32_t line = 1, col = 1;
 
   Loc loc() const { return Loc{line, col}; }
-  [[noreturn]] void fail(const std::string& m) { throw ParseError{loc(), m}; }
+  [[noreturn]] void fail(const std::string& m) { throw ParseError{{loc(), m}}; }
   static bool isIdStart(char c) { return isalpha((unsigned char)c) || c == '_' || c == '$'; }
   static bool isIdPart(char c) { return isalnum((unsigned char)c) || c == '_' || c == '$'; }
 
@@ -441,24 +444,27 @@ class Parser {
   Arena& A;
   std::vector<Tok> t;
   size_t i = 0;
+  size_t rewoundTokens = 0;
   int noIn = 0;
   int depth = 0;
   // Bounds recursion so that hostile input cannot exhaust the native stack (mobile threads are small).
   struct Nest {
     Parser& p;
     explicit Nest(Parser& pp) : p(pp) {
-      if (++p.depth > kMaxNesting) p.fail("program is nested too deeply");
+      if (p.depth == kMaxNesting) throw ParseFailure{p.loc(), "program is nested too deeply"};
+      p.depth++;
     }
     ~Nest() { p.depth--; }
   };
   static constexpr int kMaxNesting = 160;
+  static constexpr size_t kMaxBacktrackingPerToken = 8;
 
   const Tok& cur() const { return t[i]; }
   const Tok& peek(size_t k = 1) const { return t[i + k < t.size() ? i + k : t.size() - 1]; }
   bool isEof() const { return cur().k == TK::Eof; }
   Loc loc() const { return cur().loc; }
-  [[noreturn]] void fail(const std::string& m) { throw ParseError{loc(), m}; }
-  [[noreturn]] void failAt(Loc l, const std::string& m) { throw ParseError{l, m}; }
+  [[noreturn]] void fail(const std::string& m) { throw ParseError{{loc(), m}}; }
+  [[noreturn]] void failAt(Loc l, const std::string& m) { throw ParseError{{l, m}}; }
 
  public:
   // Unsupported TypeScript that parses: reported, then parsed past (as a placeholder the checker reads as
@@ -470,6 +476,10 @@ class Parser {
  private:
   void softFail(const std::string& m) { soft.push_back({i, loc(), m}); }
   void rewind(size_t to) {
+    // Bound the total replay work and discarded AST nodes from ambiguous syntax.
+    rewoundTokens += i - to;
+    if (rewoundTokens > t.size() * kMaxBacktrackingPerToken)
+      throw ParseFailure{loc(), "program requires too much parser backtracking"};
     i = to;
     while (!soft.empty() && soft.back().tok >= to) soft.pop_back();
   }
@@ -641,18 +651,18 @@ class Parser {
     }
     return parseType();
   }
-  bool looksLikeFunctionType() {
-    // at '(' : function type if matching ')' is followed by '=>'
-    size_t j = i;
-    int depth = 0;
-    for (; j < t.size(); j++) {
-      if (t[j].k == TK::Punct) {
-        if (t[j].text == "(") depth++;
-        else if (t[j].text == ")") { if (--depth == 0) break; }
-      }
-      if (t[j].k == TK::Eof) return false;
+  const Tok& afterMatchingParen() const {
+    int parens = 0;
+    for (size_t j = i; j < t.size(); j++) {
+      if (t[j].k != TK::Punct) continue;
+      if (t[j].text == "(") parens++;
+      else if (t[j].text == ")" && --parens == 0) return t[j + 1];
     }
-    return j + 1 < t.size() && t[j + 1].k == TK::Punct && t[j + 1].text == "=>";
+    return t.back();  // EOF, also returned for an unmatched '('
+  }
+  bool looksLikeFunctionType() const {
+    const Tok& after = afterMatchingParen();
+    return after.k == TK::Punct && after.text == "=>";
   }
   TypeNode* parsePrimaryType() {
     Loc l = loc();
@@ -1811,38 +1821,38 @@ class Parser {
       parseArrowBody(f);
       return f;
     }
-    if (isP("(") || isP("<")) {
-      size_t save = i;
-      if (isP("<")) {
-        // generic arrow function <T>(x: T) => ..., or else a type assertion <T>expr (parsed by parseUnary)
-        try {
-          Expr* f = A.expr(EK::Arrow, l);
-          parseTypeParams(f->typeParams);
-          parseParams(f->params, false);
-          if (eatP(":")) f->retType = parseArrowRetType();
-          if (!isP("=>") || cur().nl) { rewind(save); return nullptr; }
-          i++;
-          parseArrowBody(f);
-          return f;
-        } catch (ParseError&) {
-          rewind(save);
-          return nullptr;
-        }
+    const bool generic = isP("<");
+    if (generic || isP("(")) {
+      bool hasArrow = false;
+      if (!generic) {
+        const Tok& after = afterMatchingParen();
+        hasArrow = after.k == TK::Punct && after.text == "=>";
+        // A parenthesized expression might also precede the colon of a conditional.
+        if (!hasArrow && !(after.k == TK::Punct && after.text == ":")) return nullptr;
       }
+      size_t save = i;
+      int savedNoIn = noIn;
+      Expr* f = A.expr(EK::Arrow, l);
       try {
-        Expr* f = A.expr(EK::Arrow, l);
+        // A leading '<' can also be a type assertion, handled by parseUnary.
+        if (generic) parseTypeParams(f->typeParams);
         parseParams(f->params, false);
         if (eatP(":")) f->retType = parseArrowRetType();
-        if (!isP("=>") || cur().nl) { rewind(save); return nullptr; }
-        i++;
-        parseArrowBody(f);
-        return f;
       } catch (ParseError&) {
-        // decide: if the matching ')' is followed by '=>' this was really an arrow -> rethrow
+        if (hasArrow) throw;
         rewind(save);
-        if (looksLikeFunctionType()) throw;
+        noIn = savedNoIn;
         return nullptr;
       }
+      if (!isP("=>") || cur().nl) {
+        rewind(save);
+        noIn = savedNoIn;
+        return nullptr;
+      }
+      // The arrow token commits to this interpretation. Any body error belongs to the arrow.
+      i++;
+      parseArrowBody(f);
+      return f;
     }
     return nullptr;
   }
@@ -2589,14 +2599,14 @@ bool parseSource(SourceFile& file, Arena& arena, std::vector<CompileError>& errs
     Parser p(file, arena, std::move(toks));
     try {
       p.parseProgram();
-    } catch (ParseError&) {
+    } catch (ParseFailure&) {
       soft = std::move(p.soft);
       throw;
     }
     soft = std::move(p.soft);
     flush(softErrs ? *softErrs : errs);
     return checkDepth(file, errs) && (softErrs || soft.empty());
-  } catch (ParseError& e) {
+  } catch (ParseFailure& e) {
     flush(errs);
     errs.push_back(CompileError{file.path, e.loc, e.msg});
     return false;

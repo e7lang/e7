@@ -56,3 +56,12 @@ console.log(values);
 // destructuring parameter with a default
 const point = ({ x, y }: { x: number; y: number } = { x: 1, y: 2 }) => x + y;
 console.log(point(), point({ x: 10, y: 20 }));
+
+// A parenthesized assignment before a conditional colon is an expression.
+let current = 0;
+const choose = (flag: boolean) => flag ? (current = (current + 1)) : (current = 7);
+console.log(choose(true), choose(false), current);
+
+// An arrow can have a parenthesized function type as its return annotation.
+const constant = (value: number): (() => number) => () => value;
+console.log(constant(3)());
